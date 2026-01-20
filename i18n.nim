@@ -161,7 +161,7 @@ proc `!$`(h: Hash): Hash {.inline.} =
       result = result +% result shl 15
 
 proc get(self: StringEntry; cache: string): string =
-    shallowCopy(result, cache[self.offset.int..<self.offset.int+self.length.int])
+    cache[self.offset.int..<self.offset.int+self.length.int]
 
 proc equal(self: StringEntry; other: string; cache: string): bool =
     if self.length.int == other.len:
@@ -209,7 +209,7 @@ proc insert(self: Catalogue; key: StringEntry; value: string) =
         quit("failure to insert key!")
     else:
         self.entries[index].key = key
-        shallowCopy self.entries[index].value, value
+        self.entries[index].value = value
 
 
 proc get_bucket(self: Catalogue; key: string): int =
@@ -232,7 +232,7 @@ proc get_bucket(self: Catalogue; key: string): int =
 proc lookup(self: Catalogue; key: string): string =
     let index = self.get_bucket(key)
     if index != -1:
-        shallowCopy result, self.entries[index].value
+        result = self.entries[index].value
 
 
 proc read_string_table(f: FileStream; table_size: int; entries_size: var int; entries_offset: var int):seq[StringEntry] =
@@ -356,12 +356,12 @@ proc newCatalogue(domain: string; filename: string) : Catalogue =
                 let vsplit = cast[ByteAddress](null_byte) -% cast[ByteAddress](value_cache[0].addr)
 
                 if index <= plurals.high : # if msgid has more plurals than declared, ignore.
-                    shallowCopy plurals[index], value_cache[voffset..<vsplit]
+                    plurals[index] = value_cache[voffset..<vsplit]
                 remaining -= vsplit - voffset + 1
                 voffset = vsplit + 1
                 index += 1
 
-            shallowCopy result.plural_lookup[plural_msg], plurals
+            result.plural_lookup[plural_msg] = plurals
 
         else: # key has no plural, simple result
             result.insert( StringEntry(offset: koffset.uint32, length: klength.uint32),
@@ -428,40 +428,81 @@ proc get_locale_properties(): (string, string) =
 
 
 proc decode_impl(catalogue: Catalogue; translation: string): string {.inline.}=
-    if catalogue.use_decoder:
-        shallowCopy result, catalogue.decoder.convert(translation)
+    if catalogue != nil and catalogue.use_decoder:
+        catalogue.decoder.convert(translation)
     else:
-        shallowCopy result, translation
+        translation
 
 proc dgettext_impl( catalogue: Catalogue;
                     msgid: string;
                     info: LineInfo): string {.inline.} =
-    shallowCopy result, catalogue.lookup(msgid)
+    if catalogue != nil:
+        result = catalogue.lookup(msgid)
+    if result == "":
+        when not defined(release):
+            if catalogue == nil:
+                debug("Warning: catalogue not setted!", info)
+            else:
+                debug("Warning: translation not found! : " &
+                      "'$#' in domain '$#'".format(msgid, catalogue.domain), info)
+        result = catalogue.decode_impl(msgid)
+
+proc dgettext_impl( catalogue: Catalogue;
+                    msgctxt, msgid: string;
+                    info: LineInfo): string {.inline.} =
+    if catalogue != nil:
+        result = catalogue.lookup(msgctxt & MSGCTXT_SEPARATOR & msgid)
     if result == "":
         debug("Warning: translation not found! : " &
-              "'$#' in domain '$#'".format(msgid, catalogue.domain), info)
-        shallowCopy result, catalogue.decode_impl(msgid)
+              "'$#' in domain '$#'".format(msgctxt & "." & msgid, catalogue.domain), info)
+        result = catalogue.decode_impl(msgid)
 
 
 proc dngettext_impl(catalogue: Catalogue;
                     msgid, msgid_plural: string;
                     num: int;
                     info: LineInfo): string =
-    let plurals = catalogue.plural_lookup.getOrDefault(msgid)
+    var plurals: seq[string]
+    if catalogue != nil:
+        plurals = catalogue.plural_lookup.getOrDefault(msgid)
     if plurals == []:
-        debug("Warning: translation not found! : " &
-              "'$#/$#' in domain '$#'".format(msgid, msgid_plural, catalogue.domain), info)
+        when not defined(release):
+            if catalogue == nil:
+                debug("Warning: catalogue not setted!", info)
+            else:
+                debug("Warning: translation not found! : " &
+                      "'$#/$#' in domain '$#'".format(msgid, msgid_plural, catalogue.domain), info)
         if num == 1:
-            shallowCopy result, msgid
+            result = msgid
         else:
-            shallowCopy result, msgid_plural
+            result = msgid_plural
     else:
         var index = catalogue.plurals.evaluate(num)
         if index >= catalogue.num_plurals:
             index = 0
         let pl = plurals[index] ?? plurals[0]
-        shallowCopy result, catalogue.decode_impl(pl)
+        result = catalogue.decode_impl(pl)
 
+proc dngettext_impl(catalogue: Catalogue;
+                    msgctxt, msgid, msgid_plural: string;
+                    num: int;
+                    info: LineInfo): string =
+    var plurals: seq[string]
+    if catalogue != nil:
+        plurals = catalogue.plural_lookup.getOrDefault(msgctxt & MSGCTXT_SEPARATOR & msgid)
+    if plurals == []:
+        debug("Warning: translation not found! : " &
+              "'$#/$#' in domain '$#'".format(msgctxt & "." & msgid, msgid_plural, catalogue.domain), info)
+        if num == 1:
+            result = msgid
+        else:
+            result = msgid_plural
+    else:
+        var index = catalogue.plurals.evaluate(num)
+        if index >= catalogue.num_plurals:
+            index = 0
+        let pl = plurals[index] ?? plurals[0]
+        result = catalogue.decode_impl(pl)
 
 # gettext functions
 
@@ -520,22 +561,34 @@ template tr*(msgid: string): string =
 template pgettext*(msgctxt, msgid: string): string =
     ## Same as **gettext**, but ``msgctxt`` is used to suply a specific context
     ## for ``msgid`` lookup inside current domain.
-    gettext(msgctxt & MSGCTXT_SEPARATOR & msgid)
+    when not defined(release):
+        if CURRENT_CATALOGUE == DEFAULT_NULL_CATALOGUE:
+            debug("warning: TextDomain is not set. " &
+                  "(use 'setTextDomain' to bind a valid TextDomain as default)",
+                  instantiationInfo())
+    dgettext_impl(CURRENT_CATALOGUE, msgctxt, msgid, instantiationInfo())
 
 template npgettext*(msgctxt, msgid, msgid_plural: string; num: int): string =
     ## Same as **ngettext**, but ``msgctxt`` is used to suply a specific context
     ## for ``msgid`` lookup inside current domain.
-    ngettext(msgctxt & MSGCTXT_SEPARATOR & msgid, msgid_plural, num)
+    when not defined(release):
+        if CURRENT_CATALOGUE == DEFAULT_NULL_CATALOGUE:
+            debug("warning: TextDomain is not set. " &
+                  "(use 'setTextDomain' to bind a valid TextDomain as default)",
+                  instantiationInfo())
+    dngettext_impl(CURRENT_CATALOGUE, msgctxt, msgid, msgid_plural, num, instantiationInfo())
 
 template dpgettext*(domain, msgctxt, msgid: string): string =
     ## Same as **dgettext**, but ``msgctxt`` is used to suply a specific context
     ## for ``msgid`` lookup inside specified ``domain``.
-    dgettext(domain, msgctxt & MSGCTXT_SEPARATOR & msgid)
+    let catalogue {.gensym.} = set_text_domain_impl(domain, instantiationInfo())
+    dgettext_impl(catalogue, msgctxt, msgid, instantiationInfo())
 
 template dnpgettext*(domain, msgctxt, msgid, msgid_plural: string; num: int): string =
     ## Same as **dngettext**, but ``msgctxt`` is used to suply a specific context
     ## for ``msgid`` lookup inside specified ``domain``.
-    dngettext(domain, msgctxt & MSGCTXT_SEPARATOR & msgid, msgid_plural, num)
+    let catalogue {.gensym.} = set_text_domain_impl(domain, instantiationInfo())
+    dngettext_impl(catalogue, msgctxt, msgid, msgid_plural, num, instantiationInfo())
 
 template setTextDomain*(domain: string) : bool =
     ## Sets the current message domain used by **gettext**, **ngettext**, **pgettext**,
